@@ -1,0 +1,17 @@
+# raw / intermediate data (too large for GitHub)
+data/
+*.zip
+*.json.gz
+arxiv-metadata-oai-snapshot.json
+
+# python / notebooks
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# OS
+.DS_Store
+
+# NOTE: artifacts/ and reports/ ARE committed - the website reads them.

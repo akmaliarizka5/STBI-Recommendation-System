@@ -1,0 +1,34 @@
+"""Central settings. Every script reads its defaults from here; most can be overridden on the command line."""
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = ROOT / "data"          # prep output (large, NOT committed to git)
+ART_DIR = ROOT / "artifacts"      # model files the website loads (committed)
+REPORT_DIR = ROOT / "reports"     # evaluation results (committed, shown on the website)
+
+# --- Which arXiv fields are used, and for what ---------------------------------------------
+# Ranking (model input):        title, abstract, authors_parsed
+# Filtering / display / tuning: categories, versions, id
+# Not used:                     submitter, authors, comments, journal-ref, doi, report-no,
+#                               license, update_date
+FIELDS_USED = ["id", "title", "abstract", "categories", "versions", "authors_parsed"]
+
+# --- Filtering -------------------------------------------------------------------------------
+CATEGORY_PREFIX = ("cs.",)        # Computer Science only, matched on the PRIMARY (first) category
+MAX_AUTHORS_PER_PAPER = 30        # very large collaborations add noise and explode the graph
+MIN_ABSTRACT_WORDS = 20           # drop empty / placeholder abstracts
+MIN_AUTHOR_PAPERS = 3             # authors with fewer papers are left out of the recommender
+
+# --- Models ----------------------------------------------------------------------------------
+TFIDF_MAX_FEATURES = 100_000
+TFIDF_MIN_DF = 3
+CONTENT_DIM = 128                 # TF-IDF -> TruncatedSVD dimensions (content-based)
+CF_FACTORS = 64                   # PureSVD latent factors (collaborative filtering)
+
+# --- Evaluation ------------------------------------------------------------------------------
+TEST_YEARS = 2                    # last N years are the test window
+N_QUERIES = 3000                  # sampled query authors for evaluation
+KS = (10, 20)
+SEED = 42
+
+GITHUB_FILE_LIMIT_MB = 95         # GitHub rejects files > 100 MB
