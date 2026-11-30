@@ -1,0 +1,18 @@
+{
+  "train_until": 2009,
+  "test_years": [
+    2010,
+    2011
+  ],
+  "min_author_papers": 3,
+  "universe_authors": 2084,
+  "train_edges": 2621,
+  "authors_with_truth": 382,
+  "queries": 382,
+  "buckets": {
+    "sparse": 261,
+    "warm": 95,
+    "cold": 26
+  },
+  "minutes": 0.1
+}

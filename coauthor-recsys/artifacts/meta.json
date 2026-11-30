@@ -1,0 +1,13 @@
+{
+  "built_at": "2026-11-30 13:31 UTC",
+  "n_authors": 4732,
+  "n_papers": 14472,
+  "n_edges": 7899,
+  "min_author_papers": 3,
+  "years": [
+    2007,
+    2011
+  ],
+  "content_dim": 128,
+  "cf_factors": 64
+}
