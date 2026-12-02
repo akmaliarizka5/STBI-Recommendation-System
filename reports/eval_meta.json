@@ -1,0 +1,18 @@
+{
+  "train_until": 2024,
+  "test_years": [
+    2025,
+    2026
+  ],
+  "min_author_papers": 3,
+  "universe_authors": 168228,
+  "train_edges": 1812387,
+  "authors_with_truth": 93521,
+  "queries": 3000,
+  "buckets": {
+    "warm": 2758,
+    "sparse": 239,
+    "cold": 3
+  },
+  "minutes": 5.5
+}
