@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from models import Recommender  # noqa: E402
 
 ART, REPORTS = ROOT / "artifacts", ROOT / "reports"
+MIN_REL_SCORE = 0.05   # hide candidates scoring below 5% of the author's best match (near-zero noise)
 METHODS = {
     "Content-based (baseline)": ("content", "Similar research text: cosine similarity of TF-IDF/SVD vectors "
                                             "built from titles and abstracts."),
@@ -25,6 +26,30 @@ METHODS = {
                              "co-authors count more."),
 }
 
+# arXiv only stores the codes; names from the official arXiv Computer Science taxonomy
+CS_CATEGORIES = {
+    "cs.AI": "Artificial Intelligence", "cs.AR": "Hardware Architecture", "cs.CC": "Computational Complexity",
+    "cs.CE": "Computational Engineering, Finance, and Science", "cs.CG": "Computational Geometry",
+    "cs.CL": "Computation and Language", "cs.CR": "Cryptography and Security",
+    "cs.CV": "Computer Vision and Pattern Recognition", "cs.CY": "Computers and Society", "cs.DB": "Databases",
+    "cs.DC": "Distributed, Parallel, and Cluster Computing", "cs.DL": "Digital Libraries",
+    "cs.DM": "Discrete Mathematics", "cs.DS": "Data Structures and Algorithms", "cs.ET": "Emerging Technologies",
+    "cs.FL": "Formal Languages and Automata Theory", "cs.GL": "General Literature", "cs.GR": "Graphics",
+    "cs.GT": "Computer Science and Game Theory", "cs.HC": "Human-Computer Interaction",
+    "cs.IR": "Information Retrieval", "cs.IT": "Information Theory", "cs.LG": "Machine Learning",
+    "cs.LO": "Logic in Computer Science", "cs.MA": "Multiagent Systems", "cs.MM": "Multimedia",
+    "cs.MS": "Mathematical Software", "cs.NA": "Numerical Analysis", "cs.NE": "Neural and Evolutionary Computing",
+    "cs.NI": "Networking and Internet Architecture", "cs.OH": "Other Computer Science",
+    "cs.OS": "Operating Systems", "cs.PF": "Performance", "cs.PL": "Programming Languages", "cs.RO": "Robotics",
+    "cs.SC": "Symbolic Computation", "cs.SD": "Sound", "cs.SE": "Software Engineering",
+    "cs.SI": "Social and Information Networks", "cs.SY": "Systems and Control",
+}
+
+
+def topic_names(codes):
+    return ", ".join(CS_CATEGORIES.get(c, c) for c in str(codes).split(", "))
+
+
 st.set_page_config(page_title="CS Co-author Recommender", page_icon="🤝", layout="wide")
 
 
@@ -32,6 +57,9 @@ st.set_page_config(page_title="CS Co-author Recommender", page_icon="🤝", layo
 def load():
     authors = pd.read_parquet(ART / "authors.parquet")
     recent = pd.read_parquet(ART / "recent_papers.parquet")
+    if (ART / "paper_text.parquet").exists():
+        recent = recent.merge(pd.read_parquet(ART / "paper_text.parquet"), on="paper_id", how="left")
+    recent["abstract"] = recent["abstract"] if "abstract" in recent else ""   # artifacts built before abstracts
     rec = Recommender(sp.load_npz(ART / "adjacency.npz"),
                       np.load(ART / "content_emb.npy").astype(np.float32),
                       np.load(ART / "cf_factors.npy").astype(np.float32),
@@ -50,17 +78,24 @@ def explain(rec, authors, i, j, method):
     if method == "cf":
         return "Works with people who collaborate like your network"
     cats = set(str(authors.at[i, "top_cats"]).split(", ")) & set(str(authors.at[j, "top_cats"]).split(", "))
-    return f"Shared topics: {', '.join(sorted(cats))}" if cats else "Similar title/abstract vocabulary"
+    return f"Shared topics: {topic_names(', '.join(sorted(cats)))}" if cats else "Similar title/abstract vocabulary"
+
+
+def show_papers(recent, j):
+    for _, p in recent[recent["idx"] == j].iterrows():
+        st.markdown(f"**[{p['title']}](https://arxiv.org/abs/{p['paper_id']})** ({p['year']})")
+        if pd.notna(p["abstract"]) and p["abstract"]:
+            st.caption(p["abstract"])
 
 
 def rec_table(rec, authors, i, method, k):
-    top, sc = rec.recommend(i, method, k)
+    top, sc = rec.recommend(i, method, k, min_rel=MIN_REL_SCORE)
     return pd.DataFrame({
         "Rank": np.arange(1, len(top) + 1),
         "Author": authors["display_name"].to_numpy()[top],
         "Score": np.round(sc, 4),
         "Papers": authors["n_papers"].to_numpy()[top],
-        "Topics": authors["top_cats"].to_numpy()[top],
+        "Topics": [topic_names(c) for c in authors["top_cats"].to_numpy()[top]],
         "Why": [explain(rec, authors, i, j, method) for j in top],
     }), top
 
@@ -73,17 +108,27 @@ authors, recent, rec, meta = load()
 
 # ------------------------------------------------------------------------------------ sidebar
 with st.sidebar:
-    st.header("About")
-    st.write("Recommends **new collaborators** for Computer Science authors on arXiv, "
-             "using three different signals.")
-    for label, (_, desc) in METHODS.items():
-        st.markdown(f"**{label}**  \n{desc}")
-    k = st.slider("Number of recommendations", 5, 20, 10)
-    st.caption(f"{meta['n_authors']:,} authors · {meta['n_papers']:,} papers · "
-               f"{meta['years'][0]}-{meta['years'][1]} · authors with ≥{meta['min_author_papers']} papers · "
-               f"built {meta['built_at']}")
+    page = st.radio("Menu", ["Recommender", "About"])
+    if page == "Recommender":
+        k = st.slider("Number of recommendations", 5, 20, 10)
 
-st.title("🤝 CS Co-author Recommender")
+if page == "About":
+    st.title("About")
+    st.write("This website recommends **new collaborators** for Computer Science authors on arXiv: "
+             "people an author has not published with yet. Three methods use three different signals.")
+    for label, (_, desc) in METHODS.items():
+        st.markdown(f"**{label}**: {desc}")
+    st.subheader("Data")
+    st.write(f"arXiv dataset (Cornell University, Kaggle), primary category `cs.*` only: "
+             f"{meta['n_authors']:,} authors with at least {meta['min_author_papers']} papers, "
+             f"{meta['n_papers']:,} papers, {meta['years'][0]}-{meta['years'][1]}. Built {meta['built_at']}.")
+    st.write("Ranking uses titles, abstracts and author lists. Categories, submission dates and arXiv IDs "
+             "are used for filtering, display and the evaluation split.")
+    st.subheader("arXiv Computer Science categories")
+    st.dataframe(pd.DataFrame(CS_CATEGORIES.items(), columns=["Code", "Category"]), hide_index=True)
+    st.stop()
+
+st.title("🤝 Computer Science Co-author Recommender")
 st.caption("Find researchers you have not worked with yet, based on arXiv Computer Science papers.")
 
 query = st.text_input("Search an author by name", placeholder="e.g. Christopher Manning")
@@ -99,7 +144,7 @@ if matches.empty:
 matches = matches.nlargest(50, "n_papers")
 i = st.selectbox(f"{len(matches)} match(es), pick one", matches["idx"].tolist(),
                  format_func=lambda x: f"{authors.at[x, 'display_name']}  ·  "
-                                       f"{authors.at[x, 'n_papers']} papers  ·  {authors.at[x, 'top_cats']}")
+                                       f"{authors.at[x, 'n_papers']} papers  ·  {topic_names(authors.at[x, 'top_cats'])}")
 
 # ------------------------------------------------------------------------------------ profile
 a = authors.loc[i]
@@ -107,10 +152,10 @@ c1, c2, c3, c4 = st.columns(4)
 c1.metric("Papers", int(a["n_papers"]))
 c2.metric("Co-authors", int(rec.degree[i]))
 c3.metric("Active", f"{int(a['first_year'])}-{int(a['last_year'])}")
-c4.metric("Main topics", a["top_cats"].split(", ")[0])
+c4.metric("Main topic", a["top_cats"].split(", ")[0])
+st.caption(f"Topics: {topic_names(a['top_cats'])}")
 with st.expander("Recent papers"):
-    for _, p in recent[recent["idx"] == i].iterrows():
-        st.markdown(f"- [{p['title']}](https://arxiv.org/abs/{p['paper_id']}) ({p['year']})")
+    show_papers(recent, i)
 
 # ------------------------------------------------------------------------------------ results
 tabs = st.tabs(list(METHODS) + ["Compare", "Evaluation"])
@@ -125,6 +170,12 @@ for tab, (label, (method, desc)) in zip(tabs, METHODS.items()):
                     "(e.g. graph-based needs at least one co-author).")
         else:
             st.dataframe(table, hide_index=True)
+            if len(top) < k:
+                st.caption(f"Showing {len(top)} of {k}: the other candidates scored below "
+                           f"{MIN_REL_SCORE:.0%} of the best match, so they are hidden as weak evidence.")
+            j = st.selectbox("Preview a recommended author's recent papers", top, key=f"preview_{method}",
+                             format_func=lambda x: f"{authors.at[x, 'display_name']}  ·  {topic_names(authors.at[x, 'top_cats'])}")
+            show_papers(recent, j)
 
 with tabs[3]:
     st.caption("How much do the three methods agree for this author?")

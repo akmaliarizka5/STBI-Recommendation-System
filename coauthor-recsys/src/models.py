@@ -109,13 +109,16 @@ class Recommender:
             return self.pop.copy()
         raise ValueError(f"unknown method {method!r}")
 
-    def recommend(self, i, method, k=10):
-        """Top-k candidate indices and scores; never returns the author or existing co-authors."""
+    def recommend(self, i, method, k=10, min_rel=0.0):
+        """Top-k candidate indices and scores; never returns the author or existing co-authors.
+        min_rel > 0 also drops candidates scoring below min_rel x this author's best score (website only)."""
         s = np.array(self.scores(i, method), dtype=np.float32)
         s[i] = -np.inf
         s[self.neighbors(i)] = -np.inf
         if method != "popularity":
             s[s <= 1e-9] = -np.inf          # no evidence -> no recommendation (e.g. graph for cold authors)
+        if min_rel > 0 and np.isfinite(s).any():
+            s[s < min_rel * s[np.isfinite(s)].max()] = -np.inf
         k = min(k, self.n)
         top = np.argpartition(-s, k - 1)[:k]
         top = top[np.argsort(-s[top])]

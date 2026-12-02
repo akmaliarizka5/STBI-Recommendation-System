@@ -15,3 +15,8 @@ venv/
 .DS_Store
 
 # NOTE: artifacts/ and reports/ ARE committed - the website reads them.
+
+# secrets
+.env
+.env.*
+!.env.example

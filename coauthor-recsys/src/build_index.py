@@ -3,7 +3,8 @@ Step 3 - Fit all models on ALL data (no split) and export what the website needs
 
 Outputs (artifacts/):
   authors.parquet        idx, author_id, display_name, n_papers, first_year, last_year, top_cats
-  recent_papers.parquet  idx, paper_id, title, year        (up to 5 latest papers per author)
+  recent_papers.parquet  idx, paper_id, year               (3 latest papers per author)
+  paper_text.parquet     paper_id, title, abstract         (abstract shortened, each paper once)
   adjacency.npz          author x author co-authorship (sparse)
   content_emb.npy        author vectors, content-based   (float16)
   cf_factors.npy         author factors, PureSVD         (float16)
@@ -25,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as C
 from models import fit_all
 
+ABSTRACT_CHARS = 300   # abstract preview length on the website
+
 
 def main(min_papers=C.MIN_AUTHOR_PAPERS, data_dir=C.DATA_DIR, art_dir=C.ART_DIR):
     t0 = time.time()
@@ -37,7 +40,7 @@ def main(min_papers=C.MIN_AUTHOR_PAPERS, data_dir=C.DATA_DIR, art_dir=C.ART_DIR)
     aidx = parts["aidx"]
 
     au_u = au[au["author_id"].isin(aidx)].merge(
-        papers[["paper_id", "title", "primary_cat"]], on="paper_id", how="left")
+        papers[["paper_id", "primary_cat"]], on="paper_id", how="left")
     au_u["idx"] = au_u["author_id"].map(aidx)
 
     stats = au_u.groupby("idx").agg(n_papers=("paper_id", "nunique"),
@@ -49,11 +52,16 @@ def main(min_papers=C.MIN_AUTHOR_PAPERS, data_dir=C.DATA_DIR, art_dir=C.ART_DIR)
     adf = adf.join(stats, on="idx").join(top_cats.rename("top_cats"), on="idx")
 
     recent = (au_u.sort_values(["idx", "year"], ascending=[True, False])
-              .groupby("idx").head(5)[["idx", "paper_id", "title", "year"]])
+              .groupby("idx").head(3)[["idx", "paper_id", "year"]])
+    # each paper's text stored once (shared by its co-authors); abstract cut to keep files < 100 MB
+    text = papers.loc[papers["paper_id"].isin(set(recent["paper_id"])), ["paper_id", "title", "abstract"]].copy()
+    long = text["abstract"].str.len() > ABSTRACT_CHARS
+    text["abstract"] = text["abstract"].str.slice(0, ABSTRACT_CHARS).where(~long, lambda s: s.str.rsplit(" ", n=1).str[0] + " …")
 
     art_dir.mkdir(parents=True, exist_ok=True)
     adf.to_parquet(art_dir / "authors.parquet", index=False)
     recent.to_parquet(art_dir / "recent_papers.parquet", index=False)
+    text.to_parquet(art_dir / "paper_text.parquet", index=False)
     sp.save_npz(art_dir / "adjacency.npz", parts["A"].astype(np.float32), compressed=True)
     np.save(art_dir / "content_emb.npy", parts["E"].astype(np.float16))
     np.save(art_dir / "cf_factors.npy", parts["V"].astype(np.float16))
