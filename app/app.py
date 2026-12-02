@@ -247,7 +247,7 @@ with tabs[len(METHODS)]:
     if len(union):
         cmp = pd.DataFrame({"Author": authors["display_name"].to_numpy()[union]})
         for l in labels:
-            cmp[l.split(" (")[0]] = ["✅" if j in set(tops[l]) else "" for j in union]
+            cmp[l.replace(" (baseline)", "")] = ["✅" if j in set(tops[l]) else "" for j in union]
         cmp["Methods agreeing"] = (cmp.iloc[:, 1:] == "✅").sum(axis=1)
         st.dataframe(cmp.sort_values("Methods agreeing", ascending=False), hide_index=True)
     else:
