@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as C
 from models import author_paper_matrix, build_adjacency, fit_all
 
-EVAL_METHODS = ("content", "cf", "graph", "popularity")
+EVAL_METHODS = ("content", "cf", "graph", "graph_rw", "popularity")
 
 
 def bucket(deg):

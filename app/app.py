@@ -14,6 +14,7 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from models import Recommender  # noqa: E402
+import config as C  # noqa: E402
 
 ART, REPORTS = ROOT / "artifacts", ROOT / "reports"
 MIN_REL_SCORE = 0.05   # hide candidates scoring below 5% of the author's best match (near-zero noise)
@@ -24,6 +25,9 @@ METHODS = {
                                       "50 authors whose co-author lists are most similar to yours."),
     "Graph-based": ("graph", "Shared co-authors: Adamic-Adar score, where rarely-connected shared "
                              "co-authors count more."),
+    "Graph-based (random walk)": ("graph_rw", "Random walk with restart: a walker starts at you, moves along "
+                                              "co-authorship links and often jumps back to you; authors it visits "
+                                              "most are recommended. Reaches people 3+ steps away."),
 }
 
 # arXiv only stores the codes; names from the official arXiv Computer Science taxonomy
@@ -63,14 +67,17 @@ def load():
     meta = json.loads((ART / "meta.json").read_text())
     rec = Recommender(sp.load_npz(ART / "adjacency.npz"),
                       np.load(ART / "content_emb.npy").astype(np.float32),
-                      authors["n_papers"].to_numpy(), meta.get("cf_neighbors", 50))
+                      authors["n_papers"].to_numpy(), meta.get("cf_neighbors", 50),
+                      C.RW_ALPHA, C.RW_STEPS, C.RW_WEIGHTED, C.RW_DEGREE_NORM)
     authors["search"] = (authors["display_name"] + " " + authors["author_id"]).str.lower()
     return authors, recent, rec, meta
 
 
 def explain(rec, authors, i, j, method):
     shared = rec.shared_coauthors(i, j)
-    if method == "graph" or (method == "cf" and len(shared)):
+    if method == "graph_rw" and not len(shared):
+        return "Reached through longer paths in the co-author network (3+ steps)"
+    if method in ("graph", "graph_rw") or (method == "cf" and len(shared)):
         names = authors["display_name"].to_numpy()[shared[:3]]
         more = f" (+{len(shared) - 3})" if len(shared) > 3 else ""
         return f"Shared co-authors: {', '.join(names)}{more}"
@@ -176,7 +183,7 @@ for tab, (label, (method, desc)) in zip(tabs, METHODS.items()):
                              format_func=lambda x: f"{authors.at[x, 'display_name']}  ·  {topic_names(authors.at[x, 'top_cats'])}")
             show_papers(recent, j)
 
-with tabs[3]:
+with tabs[len(METHODS)]:
     st.caption("How much do the three methods agree for this author?")
     labels = list(METHODS)
     union = pd.unique(np.concatenate([tops[l] for l in labels])) if any(len(tops[l]) for l in labels) else []
@@ -189,7 +196,7 @@ with tabs[3]:
     else:
         st.info("No recommendations to compare.")
 
-with tabs[4]:
+with tabs[len(METHODS) + 1]:
     f = REPORTS / "metrics.csv"
     if f.exists():
         m = pd.read_csv(f)

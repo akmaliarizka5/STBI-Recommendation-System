@@ -9,6 +9,7 @@ All models work on the same author universe (row i = one author):
   cf          user-based kNN (memory-based): K most similar authors by cosine of their    [collaborative]
               co-author lists; score(c) = sum over neighbours u of sim(a, u) * [u worked with c]
   graph       Adamic-Adar: sum over shared co-authors z of 1 / log(degree(z))            [graph]
+  graph_rw    random walk with restart (personalized PageRank) from the author           [graph, random walk]
   popularity  most prolific authors (evaluation reference only)
 """
 import re
@@ -65,7 +66,8 @@ def fit_content(papers, X, dim, max_features, min_df, seed):
 
 # ------------------------------------------------------------------------------- recommending
 class Recommender:
-    def __init__(self, A, content_emb, popularity, k_neighbors=50):
+    def __init__(self, A, content_emb, popularity, k_neighbors=50,
+                 rw_alpha=0.3, rw_steps=10, rw_weighted=False, rw_degree_norm=0.0):
         self.B = A.tocsr().astype(np.float32)
         self.B.data[:] = 1.0
         deg = np.diff(self.B.indptr)
@@ -76,6 +78,11 @@ class Recommender:
         self.k_neighbors = k_neighbors
         self.pop = np.asarray(popularity, np.float32)
         self.n = self.B.shape[0]
+        # random walk settings (graph_rw); can be changed after fitting, e.g. by tune_graph.py
+        self.W = A.tocsr().astype(np.float32)          # weighted edges: number of shared papers
+        self.rw_alpha, self.rw_steps = rw_alpha, rw_steps
+        self.rw_weighted, self.rw_degree_norm = rw_weighted, rw_degree_norm
+        self._PT = {}                                  # cached transition matrices (transposed)
 
     def neighbors(self, i):
         return self.B.indices[self.B.indptr[i]:self.B.indptr[i + 1]]
@@ -97,9 +104,41 @@ class Recommender:
         if method == "graph":
             nb = self.neighbors(i)
             return self._spread(nb, self.aa_w[nb])
+        if method == "graph_rw":
+            return self._random_walk(i)
         if method == "popularity":
             return self.pop.copy()
         raise ValueError(f"unknown method {method!r}")
+
+    def _transition_T(self, weighted):
+        """P^T where P[u, v] = probability of stepping from u to v (row-normalised edge weights)."""
+        if weighted not in self._PT:
+            M = self.W.copy() if weighted else self.B.copy()
+            out = np.asarray(M.sum(axis=1)).ravel()
+            inv = np.divide(1.0, out, out=np.zeros_like(out), where=out > 0)
+            self._PT[weighted] = (sp.diags(inv.astype(np.float32)) @ M).T.tocsr()
+        return self._PT[weighted]
+
+    def _random_walk(self, i):
+        """Random walk with restart (personalized PageRank), computed by power iteration.
+
+        A walker starts at author i. At every step it either jumps back to i (probability alpha)
+        or moves to a random co-author of where it stands (probability 1 - alpha; with rw_weighted,
+        co-authors you wrote more papers with are more likely). The score of author j is how often the
+        walker visits j in the long run: many short paths from i to j -> high score. Unlike Adamic-Adar
+        it reaches authors 3+ steps away. Optionally divide by degree^rw_degree_norm so very well
+        connected hubs, which every walk passes through, do not dominate the list.
+        """
+        PT = self._transition_T(self.rw_weighted)
+        a = self.rw_alpha
+        p = np.zeros(self.n, np.float32)
+        p[i] = 1.0
+        for _ in range(self.rw_steps):
+            p = (1 - a) * (PT @ p)
+            p[i] += a
+        if self.rw_degree_norm > 0:
+            p = p / np.maximum(self.degree, 1).astype(np.float32) ** self.rw_degree_norm
+        return p
 
     def _spread(self, idx, weights):
         """sum_u weights[u] * row u of the co-authorship matrix -> score for every author"""
@@ -136,5 +175,5 @@ def fit_all(papers, authorship, min_papers, cfg):
     print("  fitting content-based (TF-IDF + SVD) ...", flush=True)
     E = fit_content(papers, X, cfg.CONTENT_DIM, cfg.TFIDF_MAX_FEATURES, cfg.TFIDF_MIN_DF, cfg.SEED)
     pop = np.asarray(X.sum(axis=1)).ravel()
-    rec = Recommender(A, E, pop, cfg.CF_NEIGHBORS)                     # kNN needs no training
+    rec = Recommender(A, E, pop, cfg.CF_NEIGHBORS, cfg.RW_ALPHA, cfg.RW_STEPS, cfg.RW_WEIGHTED, cfg.RW_DEGREE_NORM)                     # kNN needs no training
     return authors, rec, {"X": X, "A": A, "E": E, "papers": papers, "aidx": aidx}
