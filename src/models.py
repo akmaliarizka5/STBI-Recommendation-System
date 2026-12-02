@@ -6,7 +6,8 @@ All models work on the same author universe (row i = one author):
   A  author x author  co-authorship matrix (weight = number of shared papers)
 
   content     cosine( mean TF-IDF/SVD vector of my papers, mean vector of theirs )      [baseline]
-  cf          PureSVD on A: score = (A_i V) V^T                                          [collaborative]
+  cf          user-based kNN (memory-based): K most similar authors by cosine of their    [collaborative]
+              co-author lists; score(c) = sum over neighbours u of sim(a, u) * [u worked with c]
   graph       Adamic-Adar: sum over shared co-authors z of 1 / log(degree(z))            [graph]
   popularity  most prolific authors (evaluation reference only)
 """
@@ -62,23 +63,9 @@ def fit_content(papers, X, dim, max_features, min_df, seed):
     return normalize(np.asarray(X @ P)).astype(np.float32)   # author = mean of own paper vectors
 
 
-def fit_cf(A, k, seed):
-    """PureSVD (Cremonesi et al., 2010) on the binary co-authorship matrix. Returns V (N x k)."""
-    from scipy.sparse.linalg import svds
-
-    B = A.copy().astype(np.float64)
-    B.data[:] = 1.0
-    if B.nnz == 0:
-        return np.zeros((B.shape[0], 1), np.float32)
-    k = max(1, min(k, min(B.shape) - 1))
-    v0 = np.random.default_rng(seed).random(B.shape[0])
-    _, _, vt = svds(B, k=k, v0=v0)
-    return vt.T.astype(np.float32)
-
-
 # ------------------------------------------------------------------------------- recommending
 class Recommender:
-    def __init__(self, A, content_emb, cf_factors, popularity):
+    def __init__(self, A, content_emb, popularity, k_neighbors=50):
         self.B = A.tocsr().astype(np.float32)
         self.B.data[:] = 1.0
         deg = np.diff(self.B.indptr)
@@ -86,7 +73,7 @@ class Recommender:
         self.aa_w = np.zeros(len(deg), np.float32)
         self.aa_w[deg > 1] = 1.0 / np.log(deg[deg > 1])
         self.E = np.asarray(content_emb, np.float32)
-        self.V = np.asarray(cf_factors, np.float32)
+        self.k_neighbors = k_neighbors
         self.pop = np.asarray(popularity, np.float32)
         self.n = self.B.shape[0]
 
@@ -100,14 +87,24 @@ class Recommender:
         if method == "content":
             return self.E @ self.E[i]
         if method == "cf":
-            return self.V @ np.asarray(self.B[i] @ self.V).ravel()
+            shared = np.asarray((self.B[i] @ self.B).todense()).ravel()      # shared co-authors with everyone
+            sim = shared / np.sqrt(max(self.degree[i], 1) * np.maximum(self.degree, 1))   # cosine
+            sim[i] = 0
+            k = min(self.k_neighbors, self.n - 1)
+            nn = np.argpartition(-sim, k - 1)[:k]
+            nn = nn[sim[nn] > 0]
+            return self._spread(nn, sim[nn])                                  # neighbours' co-authors
         if method == "graph":
             nb = self.neighbors(i)
-            row = sp.csr_matrix((self.aa_w[nb], (np.zeros(len(nb), int), nb)), shape=(1, self.n))
-            return np.asarray((row @ self.B).todense()).ravel()
+            return self._spread(nb, self.aa_w[nb])
         if method == "popularity":
             return self.pop.copy()
         raise ValueError(f"unknown method {method!r}")
+
+    def _spread(self, idx, weights):
+        """sum_u weights[u] * row u of the co-authorship matrix -> score for every author"""
+        row = sp.csr_matrix((weights, (np.zeros(len(idx), int), idx)), shape=(1, self.n))
+        return np.asarray((row @ self.B).todense()).ravel()
 
     def recommend(self, i, method, k=10, min_rel=0.0):
         """Top-k candidate indices and scores; never returns the author or existing co-authors.
@@ -138,8 +135,6 @@ def fit_all(papers, authorship, min_papers, cfg):
     print(f"  universe: {len(authors):,} authors, {len(papers):,} papers, {A.nnz // 2:,} co-author edges")
     print("  fitting content-based (TF-IDF + SVD) ...", flush=True)
     E = fit_content(papers, X, cfg.CONTENT_DIM, cfg.TFIDF_MAX_FEATURES, cfg.TFIDF_MIN_DF, cfg.SEED)
-    print("  fitting collaborative filtering (PureSVD) ...", flush=True)
-    V = fit_cf(A, cfg.CF_FACTORS, cfg.SEED)
     pop = np.asarray(X.sum(axis=1)).ravel()
-    rec = Recommender(A, E, V, pop)
-    return authors, rec, {"X": X, "A": A, "E": E, "V": V, "papers": papers, "aidx": aidx}
+    rec = Recommender(A, E, pop, cfg.CF_NEIGHBORS)                     # kNN needs no training
+    return authors, rec, {"X": X, "A": A, "E": E, "papers": papers, "aidx": aidx}

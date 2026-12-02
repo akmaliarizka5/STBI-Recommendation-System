@@ -7,7 +7,6 @@ Outputs (artifacts/):
   paper_text.parquet     paper_id, title, abstract         (abstract shortened, each paper once)
   adjacency.npz          author x author co-authorship (sparse)
   content_emb.npy        author vectors, content-based   (float16)
-  cf_factors.npy         author factors, PureSVD         (float16)
   meta.json
 
 Usage:
@@ -64,12 +63,11 @@ def main(min_papers=C.MIN_AUTHOR_PAPERS, data_dir=C.DATA_DIR, art_dir=C.ART_DIR)
     text.to_parquet(art_dir / "paper_text.parquet", index=False)
     sp.save_npz(art_dir / "adjacency.npz", parts["A"].astype(np.float32), compressed=True)
     np.save(art_dir / "content_emb.npy", parts["E"].astype(np.float16))
-    np.save(art_dir / "cf_factors.npy", parts["V"].astype(np.float16))
     meta = {"built_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             "n_authors": len(authors), "n_papers": int(len(parts["papers"])),
             "n_edges": int(parts["A"].nnz // 2), "min_author_papers": min_papers,
             "years": [int(au["year"].min()), int(au["year"].max())],
-            "content_dim": int(parts["E"].shape[1]), "cf_factors": int(parts["V"].shape[1])}
+            "content_dim": int(parts["E"].shape[1]), "cf_neighbors": C.CF_NEIGHBORS}
     (art_dir / "meta.json").write_text(json.dumps(meta, indent=2))
 
     print("\nArtifact sizes:")

@@ -20,8 +20,8 @@ MIN_REL_SCORE = 0.05   # hide candidates scoring below 5% of the author's best m
 METHODS = {
     "Content-based (baseline)": ("content", "Similar research text: cosine similarity of TF-IDF/SVD vectors "
                                             "built from titles and abstracts."),
-    "Collaborative filtering": ("cf", "Similar collaboration patterns: PureSVD latent factors of the "
-                                      "co-authorship matrix."),
+    "Collaborative filtering": ("cf", "Authors like you work with them: user-based kNN, finding the "
+                                      "50 authors whose co-author lists are most similar to yours."),
     "Graph-based": ("graph", "Shared co-authors: Adamic-Adar score, where rarely-connected shared "
                              "co-authors count more."),
 }
@@ -60,12 +60,11 @@ def load():
     if (ART / "paper_text.parquet").exists():
         recent = recent.merge(pd.read_parquet(ART / "paper_text.parquet"), on="paper_id", how="left")
     recent["abstract"] = recent["abstract"] if "abstract" in recent else ""   # artifacts built before abstracts
+    meta = json.loads((ART / "meta.json").read_text())
     rec = Recommender(sp.load_npz(ART / "adjacency.npz"),
                       np.load(ART / "content_emb.npy").astype(np.float32),
-                      np.load(ART / "cf_factors.npy").astype(np.float32),
-                      authors["n_papers"].to_numpy())
+                      authors["n_papers"].to_numpy(), meta.get("cf_neighbors", 50))
     authors["search"] = (authors["display_name"] + " " + authors["author_id"]).str.lower()
-    meta = json.loads((ART / "meta.json").read_text())
     return authors, recent, rec, meta
 
 
@@ -76,7 +75,7 @@ def explain(rec, authors, i, j, method):
         more = f" (+{len(shared) - 3})" if len(shared) > 3 else ""
         return f"Shared co-authors: {', '.join(names)}{more}"
     if method == "cf":
-        return "Works with people who collaborate like your network"
+        return "Co-author of authors whose collaborators overlap with yours"
     cats = set(str(authors.at[i, "top_cats"]).split(", ")) & set(str(authors.at[j, "top_cats"]).split(", "))
     return f"Shared topics: {topic_names(', '.join(sorted(cats)))}" if cats else "Similar title/abstract vocabulary"
 
@@ -128,7 +127,7 @@ if page == "About":
     st.dataframe(pd.DataFrame(CS_CATEGORIES.items(), columns=["Code", "Category"]), hide_index=True)
     st.stop()
 
-st.title("🤝 Computer Science Co-author Recommender")
+st.title("🤝 CS Co-author Recommender")
 st.caption("Find researchers you have not worked with yet, based on arXiv Computer Science papers.")
 
 query = st.text_input("Search an author by name", placeholder="e.g. Christopher Manning")

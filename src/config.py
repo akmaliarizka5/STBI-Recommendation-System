@@ -23,7 +23,7 @@ MIN_AUTHOR_PAPERS = 3             # authors with fewer papers are left out of th
 TFIDF_MAX_FEATURES = 100_000
 TFIDF_MIN_DF = 3
 CONTENT_DIM = 128                 # TF-IDF -> TruncatedSVD dimensions (content-based)
-CF_FACTORS = 64                   # PureSVD latent factors (collaborative filtering)
+CF_NEIGHBORS = 50                 # K most similar authors in user-based kNN (collaborative filtering)
 
 # --- Evaluation ------------------------------------------------------------------------------
 TEST_YEARS = 2                    # last N years are the test window
