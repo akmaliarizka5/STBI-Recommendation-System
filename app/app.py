@@ -14,6 +14,7 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from models import Recommender  # noqa: E402
+import config as C  # noqa: E402
 
 ART, REPORTS = ROOT / "artifacts", ROOT / "reports"
 MIN_REL_SCORE = 0.05   # hide candidates scoring below 5% of the author's best match (near-zero noise)
@@ -24,6 +25,9 @@ METHODS = {
                                       "50 authors whose co-author lists are most similar to yours."),
     "Graph-based": ("graph", "Shared co-authors: Adamic-Adar score, where rarely-connected shared "
                              "co-authors count more."),
+    "Graph-based (random walk)": ("graph_rw", "Random walk with restart: a walker starts at you, moves along "
+                                              "co-authorship links and often jumps back to you; authors it visits "
+                                              "most are recommended. Reaches people 3+ steps away."),
 }
 
 # arXiv only stores the codes; names from the official arXiv Computer Science taxonomy
@@ -63,14 +67,17 @@ def load():
     meta = json.loads((ART / "meta.json").read_text())
     rec = Recommender(sp.load_npz(ART / "adjacency.npz"),
                       np.load(ART / "content_emb.npy").astype(np.float32),
-                      authors["n_papers"].to_numpy(), meta.get("cf_neighbors", 50))
+                      authors["n_papers"].to_numpy(), meta.get("cf_neighbors", 50),
+                      C.RW_ALPHA, C.RW_STEPS, C.RW_WEIGHTED, C.RW_DEGREE_NORM)
     authors["search"] = (authors["display_name"] + " " + authors["author_id"]).str.lower()
     return authors, recent, rec, meta
 
 
 def explain(rec, authors, i, j, method):
     shared = rec.shared_coauthors(i, j)
-    if method == "graph" or (method == "cf" and len(shared)):
+    if method == "graph_rw" and not len(shared):
+        return "Reached through longer paths in the co-author network (3+ steps)"
+    if method in ("graph", "graph_rw") or (method == "cf" and len(shared)):
         names = authors["display_name"].to_numpy()[shared[:3]]
         more = f" (+{len(shared) - 3})" if len(shared) > 3 else ""
         return f"Shared co-authors: {', '.join(names)}{more}"
@@ -78,6 +85,54 @@ def explain(rec, authors, i, j, method):
         return "Co-author of authors whose collaborators overlap with yours"
     cats = set(str(authors.at[i, "top_cats"]).split(", ")) & set(str(authors.at[j, "top_cats"]).split(", "))
     return f"Shared topics: {topic_names(', '.join(sorted(cats)))}" if cats else "Similar title/abstract vocabulary"
+
+
+def _q(text):
+    return str(text).replace('"', "'")
+
+
+def path_to(rec, i, j):
+    """One short path from author i to candidate j: [i, z, j] (shared co-author) or [i, z, y, j] (3 steps)."""
+    shared = rec.shared_coauthors(i, j)
+    if len(shared):
+        return [i, shared[np.argmax(rec.aa_w[shared])], j]          # the most informative shared co-author
+    nb_i = rec.neighbors(i)
+    for y in rec.neighbors(j):
+        z = np.intersect1d(nb_i, rec.neighbors(y), assume_unique=True)
+        if len(z):
+            return [i, z[0], y, j]
+    return [i, j]
+
+
+def network_dot(rec, authors, i, top, method, n_show=5):
+    """Graphviz picture: you (purple) -> co-authors on the way (amber) -> recommended authors (green)."""
+    names = authors["display_name"].to_numpy()
+    lines = ["graph G {", 'rankdir=LR; bgcolor="transparent"; nodesep=0.25;',
+             'node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, color="#B4B2A9"];',
+             'edge [color="#888780"];',
+             f'"n{i}" [label="{_q(names[i])}\\n(you)", fillcolor="#CECBF6"];']
+    seen, edges = {i}, set()
+    for j in top[:n_show]:
+        if method == "graph":
+            hops = [[i, z, j] for z in rec.shared_coauthors(i, j)[:3]]
+        else:
+            hops = [path_to(rec, i, j)]
+        for path in hops:
+            for v in path[1:]:
+                if v in seen:
+                    continue
+                seen.add(v)
+                if v == j or v in top[:n_show]:
+                    lines.append(f'"n{v}" [label="{_q(names[v])}", fillcolor="#9FE1CB"];')
+                else:
+                    lines.append(f'"n{v}" [label="{_q(names[v])}\\n{int(rec.degree[v])} co-authors", '
+                                 f'fillcolor="#FAC775"];')
+            for a, b in zip(path, path[1:]):
+                if (a, b) not in edges:
+                    edges.add((a, b))
+                    lines.append(f'"n{a}" -- "n{b}";')
+    lines.append("}")
+    return "\n".join(lines)
 
 
 def show_papers(recent, j):
@@ -175,21 +230,30 @@ for tab, (label, (method, desc)) in zip(tabs, METHODS.items()):
             j = st.selectbox("Preview a recommended author's recent papers", top, key=f"preview_{method}",
                              format_func=lambda x: f"{authors.at[x, 'display_name']}  ·  {topic_names(authors.at[x, 'top_cats'])}")
             show_papers(recent, j)
+            if method in ("graph", "graph_rw"):
+                with st.expander("Show the co-author network behind the top 5", expanded=True):
+                    st.caption("Purple = you · Amber = co-authors on the way (fewer co-authors = stronger "
+                               "signal) · Green = recommended authors."
+                               + (" Each green author is linked through up to 3 shared co-authors."
+                                  if method == "graph" else
+                                  " One shortest path is shown per recommendation; 3-step paths are the ones "
+                                  "Adamic-Adar cannot find."))
+                    st.graphviz_chart(network_dot(rec, authors, i, top, method))
 
-with tabs[3]:
-    st.caption("How much do the three methods agree for this author?")
+with tabs[len(METHODS)]:
+    st.caption("How much do the methods agree for this author?")
     labels = list(METHODS)
     union = pd.unique(np.concatenate([tops[l] for l in labels])) if any(len(tops[l]) for l in labels) else []
     if len(union):
         cmp = pd.DataFrame({"Author": authors["display_name"].to_numpy()[union]})
         for l in labels:
-            cmp[l.split(" (")[0]] = ["✅" if j in set(tops[l]) else "" for j in union]
+            cmp[l.replace(" (baseline)", "")] = ["✅" if j in set(tops[l]) else "" for j in union]
         cmp["Methods agreeing"] = (cmp.iloc[:, 1:] == "✅").sum(axis=1)
         st.dataframe(cmp.sort_values("Methods agreeing", ascending=False), hide_index=True)
     else:
         st.info("No recommendations to compare.")
 
-with tabs[4]:
+with tabs[len(METHODS) + 1]:
     f = REPORTS / "metrics.csv"
     if f.exists():
         m = pd.read_csv(f)
