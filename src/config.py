@@ -26,9 +26,9 @@ CONTENT_DIM = 128                 # TF-IDF -> TruncatedSVD dimensions (content-b
 CF_NEIGHBORS = 50                 # K most similar authors in user-based kNN (collaborative filtering)
 
 # Random walk with restart (graph_rw) - tune with src/tune_graph.py, then copy the best values here
-RW_ALPHA = 0.3                    # restart probability: higher = stay closer to the author
+RW_ALPHA = 0.5                    # restart probability: higher = stay closer to the author
 RW_STEPS = 10                     # power-iteration steps (walk length considered)
-RW_WEIGHTED = False               # True = step more often to co-authors you share many papers with
+RW_WEIGHTED = True               # True = step more often to co-authors you share many papers with
 RW_DEGREE_NORM = 0.0              # divide score by degree^x to push down hubs (0 = off, 0.5 / 1 = stronger)
 
 # --- Evaluation ------------------------------------------------------------------------------
