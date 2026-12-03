@@ -1,6 +1,7 @@
 [theme]
-primaryColor = "#A8432E"
-backgroundColor = "#F7F5F0"
-secondaryBackgroundColor = "#EDE9DF"
-textColor = "#14213D"
+# UGM slide palette
+primaryColor = "#074364"
+backgroundColor = "#F4F5FB"
+secondaryBackgroundColor = "#ECEDEF"
+textColor = "#1F2933"
 font = "sans serif"

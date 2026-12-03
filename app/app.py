@@ -357,7 +357,7 @@ c1, c2, c3, c4 = st.columns(4)
 c1.metric("Papers", int(a["n_papers"]))
 c2.metric("Co-authors", int(rec.degree[i]))
 c3.metric("Active", f"{int(a['first_year'])}-{int(a['last_year'])}")
-c4.metric("Main topic", a["top_cats"].split(", ")[0])
+c4.metric("Main topic", topic_names(a["top_cats"].split(", ")[0]))
 st.caption(f"Topics: {topic_names(a['top_cats'])}")
 with st.expander("Recent papers"):
     show_papers(recent, i)
