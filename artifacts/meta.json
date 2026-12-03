@@ -1,5 +1,5 @@
 {
-  "built_at": "2026-12-02 09:04 UTC",
+  "built_at": "2026-12-03 04:08 UTC",
   "n_authors": 247361,
   "n_papers": 810606,
   "n_edges": 3575433,
@@ -9,5 +9,5 @@
     2026
   ],
   "content_dim": 128,
-  "cf_factors": 64
+  "cf_neighbors": 50
 }
