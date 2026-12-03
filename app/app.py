@@ -186,6 +186,110 @@ def show_aa_details(rec, authors, i, j, table, top):
     st.dataframe(pd.DataFrame(rows), hide_index=True)
 
 
+def _step_probs(rec, u, vs):
+    """Probability that the random walker at u steps next to each author in vs."""
+    M = rec.W if rec.rw_weighted else rec.B
+    row = M.getrow(u)
+    total = row.sum()
+    if total <= 0 or len(vs) == 0:
+        return np.zeros(len(vs))
+    return np.asarray(row[:, vs].todense()).ravel() / total
+
+
+def rw_by_length(rec, i):
+    """Score contribution of every walk length L, for all authors at once (one pass of the walk)."""
+    a, T = rec.rw_alpha, rec.rw_steps
+    PT = rec._transition_T(rec.rw_weighted)
+    norm = np.maximum(rec.degree, 1).astype(np.float32) ** rec.rw_degree_norm if rec.rw_degree_norm > 0 else 1.0
+    q = np.zeros(rec.n, np.float32); q[i] = 1.0
+    out = {}
+    for L in range(1, T + 1):
+        q = PT @ q
+        out[L] = (1 - a) ** L * (a if L < T else 1.0) * q / norm
+    return out
+
+
+def rw_breakdown(rec, i, j, n_paths=5, lengths=None):
+    """Split the random walk score of j by path length, and list the strongest 2- and 3-step paths.
+
+    The score is a sum over walk lengths L: alpha * (1 - alpha)^L * P^L[i, j] (the last length gets
+    (1 - alpha)^T). So each path i -> ... -> j adds alpha * (1 - alpha)^L * (product of step probabilities).
+    """
+    a = rec.rw_alpha
+    norm = float(max(rec.degree[j], 1)) ** rec.rw_degree_norm if rec.rw_degree_norm > 0 else 1.0
+    lengths = lengths if lengths is not None else rw_by_length(rec, i)
+    by_len = {L: float(v[j]) for L, v in lengths.items()}
+    if n_paths == 0:
+        return by_len, [], 0
+    nb_i, nb_j = rec.neighbors(i), rec.neighbors(j)
+    p_i = dict(zip(nb_i, _step_probs(rec, i, nb_i)))
+    paths = []
+    for z in nb_i:                                  # 2 steps: i -> z -> j
+        if z in set(nb_j):
+            paths.append(([i, z, j], a * (1 - a) ** 2 * p_i[z] * _step_probs(rec, z, [j])[0] / norm))
+    nb_j_set = set(nb_j)
+    for z in nb_i:                                  # 3 steps: i -> z -> y -> j
+        ys = [y for y in rec.neighbors(z) if y in nb_j_set and y != i]
+        if not ys:
+            continue
+        p_zy = _step_probs(rec, z, ys)
+        for y, pzy in zip(ys, p_zy):
+            paths.append(([i, z, y, j], a * (1 - a) ** 3 * p_i[z] * pzy * _step_probs(rec, y, [j])[0] / norm))
+    paths.sort(key=lambda t: -t[1])
+    return by_len, paths[:n_paths], len(paths)
+
+
+def show_rw_details(rec, authors, i, j, table, top):
+    """Explain the random walk score of the selected recommendation."""
+    names = authors["display_name"].to_numpy()
+    lengths = rw_by_length(rec, i)
+    by_len, paths, n_paths = rw_breakdown(rec, i, j, lengths=lengths)
+    score = sum(by_len.values())
+    steps = 2 if by_len.get(2, 0) > 0 else 3 if by_len.get(3, 0) > 0 else "4+"
+    aa = rec.scores(i, "graph").copy(); aa[i] = 0; aa[rec.neighbors(i)] = 0
+    aa_rank = int((aa > aa[j]).sum()) + 1 if aa[j] > 0 else None
+    st.markdown(f"A walker starts at **{names[i]}**. At every step it either jumps back home "
+                f"(probability {rec.rw_alpha:.0%}) or moves to a random co-author"
+                + (", preferring people it has written more papers with" if rec.rw_weighted else "")
+                + f". It spends **{score:.3%}** of its time at **{names[j]}**: that is the score "
+                f"({score:.4f}).")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Steps away", steps)
+    c2.metric("Shared co-authors", len(rec.shared_coauthors(i, j)))
+    c3.metric("Adamic-Adar rank", f"#{aa_rank}" if aa_rank else "not found",
+              help="Where Adamic-Adar ranks this author. 'not found' = no shared co-author, so only "
+                   "the random walk can reach them.")
+    parts = pd.DataFrame({"Path length": ["2 steps (shared co-author)", "3 steps", "4+ steps"],
+                          "Share of the score": [by_len.get(2, 0), by_len.get(3, 0),
+                                                 sum(v for L, v in by_len.items() if L >= 4)]})
+    parts["Share of the score"] = 100 * parts["Share of the score"] / score if score > 0 else 0.0
+    st.markdown("**Where the score comes from**")
+    st.dataframe(parts, hide_index=True, column_config={"Share of the score": st.column_config.ProgressColumn(
+        format="%.1f%%", min_value=0.0, max_value=100.0)})
+    if paths:
+        st.markdown(f"**Strongest paths** (top {len(paths)} of {n_paths} paths with 2-3 steps)")
+        st.dataframe(pd.DataFrame({
+            "Path": [" → ".join(names[v] for v in pth) for pth, _ in paths],
+            "Steps": [len(pth) - 1 for pth, _ in paths],
+            "Share of the score": [100 * c / score for _, c in paths],
+        }), hide_index=True, column_config={"Share of the score": st.column_config.ProgressColumn(
+            format="%.1f%%", min_value=0.0, max_value=100.0)})
+    st.caption("Shorter paths count much more: each extra step multiplies by (1 - restart probability), "
+               "and a path through someone with many co-authors is split over all of them.")
+
+    st.markdown("**All recommendations at a glance**")
+    rows = []
+    for r, jj in enumerate(top):
+        bl, _, _ = rw_breakdown(rec, i, jj, n_paths=0, lengths=lengths)
+        tot = sum(bl.values())
+        rows.append({"Rank": r + 1, "Author": names[jj], "Score": float(table["Score"].iloc[r]),
+                     "Steps away": str(2 if bl.get(2, 0) > 0 else 3 if bl.get(3, 0) > 0 else "4+"),
+                     "From 2-step paths": round(100 * bl.get(2, 0) / tot, 1) if tot else 0.0,
+                     "Adamic-Adar rank": (f"#{int((aa > aa[jj]).sum()) + 1}" if aa[jj] > 0 else "not found")})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, column_config={
+        "From 2-step paths": st.column_config.NumberColumn(format="%.1f%%")})
+
+
 def rec_table(rec, authors, i, method, k):
     top, sc = rec.recommend(i, method, k, min_rel=MIN_REL_SCORE)
     df = pd.DataFrame({
@@ -279,7 +383,10 @@ for tab, (label, (method, desc)) in zip(tabs, METHODS.items()):
             if method == "graph":
                 with st.expander("How is this score computed? (Adamic-Adar breakdown)", expanded=True):
                     show_aa_details(rec, authors, i, j, table, top)
-            with st.expander("Recent papers of this author", expanded=method != "graph"):
+            if method == "graph_rw":
+                with st.expander("How is this score computed? (random walk breakdown)", expanded=True):
+                    show_rw_details(rec, authors, i, j, table, top)
+            with st.expander("Recent papers of this author", expanded=method not in ("graph", "graph_rw")):
                 show_papers(recent, j)
             if method in ("graph", "graph_rw"):
                 with st.expander("Show the co-author network behind the top 5", expanded=True):
