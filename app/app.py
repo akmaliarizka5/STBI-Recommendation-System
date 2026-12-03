@@ -17,6 +17,7 @@ from models import Recommender  # noqa: E402
 import config as C  # noqa: E402
 
 ART, REPORTS = ROOT / "artifacts", ROOT / "reports"
+MERGED_NAME_HINT = 300   # a "co-author" with more links than this is probably several people sharing one name
 MIN_REL_SCORE = 0.05   # hide candidates scoring below 5% of the author's best match (near-zero noise)
 METHODS = {
     "Content-based (baseline)": ("content", "Similar research text: cosine similarity of TF-IDF/SVD vectors "
@@ -142,16 +143,62 @@ def show_papers(recent, j):
             st.caption(p["abstract"])
 
 
+def aa_breakdown(rec, authors, i, j):
+    """Adamic-Adar score of candidate j, split into the points each shared co-author contributes."""
+    shared = np.asarray(rec.shared_coauthors(i, j))
+    deg = rec.degree[shared].astype(int)
+    pts = rec.aa_w[shared]
+    order = np.argsort(-pts)
+    return pd.DataFrame({
+        "Shared co-author": authors["display_name"].to_numpy()[shared][order],
+        "Their co-authors": deg[order],
+        "Points = 1 / ln(co-authors)": np.round(pts[order], 4),
+        "Note": ["very many co-authors: may be several people with the same name" if d > MERGED_NAME_HINT else ""
+                 for d in deg[order]],
+    })
+
+
+def show_aa_details(rec, authors, i, j, table, top):
+    """Explain where the Adamic-Adar score of the selected recommendation comes from."""
+    bd = aa_breakdown(rec, authors, i, j)
+    me, them = authors.at[i, "display_name"], authors.at[j, "display_name"]
+    total = bd["Points = 1 / ln(co-authors)"].sum()
+    st.markdown(f"**{them}** is linked to **{me}** through **{len(bd)} shared co-author(s)**. "
+                f"Each one adds `1 / ln(number of their co-authors)` points, so a shared co-author who works with "
+                f"few people adds more than a very well-connected one. Total: **{total:.4f}** = the score in the table.")
+    st.dataframe(bd, hide_index=True, column_config={
+        "Points = 1 / ln(co-authors)": st.column_config.ProgressColumn(
+            format="%.4f", min_value=0.0, max_value=float(max(bd["Points = 1 / ln(co-authors)"].max(), 1e-9))),
+    })
+    st.caption("Reference: 2 co-authors → 1.44 points · 5 → 0.62 · 10 → 0.43 · 100 → 0.22 · 1,000 → 0.14")
+
+    st.markdown("**All recommendations at a glance**: more shared co-authors does not always mean a higher "
+                "score; what counts is how *rare* those shared co-authors are.")
+    rows = []
+    for r, jj in enumerate(top):
+        b = aa_breakdown(rec, authors, i, jj)
+        n = len(b)
+        rows.append({"Rank": r + 1, "Author": authors.at[jj, "display_name"], "Shared co-authors": n,
+                     "Score": float(table["Score"].iloc[r]),
+                     "Points per shared co-author": round(float(table["Score"].iloc[r]) / n, 4) if n else 0.0,
+                     "Rarest shared co-author": (f"{b['Shared co-author'].iloc[0]} ({b['Their co-authors'].iloc[0]})"
+                                                 if n else "")})
+    st.dataframe(pd.DataFrame(rows), hide_index=True)
+
+
 def rec_table(rec, authors, i, method, k):
     top, sc = rec.recommend(i, method, k, min_rel=MIN_REL_SCORE)
-    return pd.DataFrame({
+    df = pd.DataFrame({
         "Rank": np.arange(1, len(top) + 1),
         "Author": authors["display_name"].to_numpy()[top],
         "Score": np.round(sc, 4),
         "Papers": authors["n_papers"].to_numpy()[top],
         "Topics": [topic_names(c) for c in authors["top_cats"].to_numpy()[top]],
         "Why": [explain(rec, authors, i, j, method) for j in top],
-    }), top
+    })
+    if method in ("graph", "graph_rw"):
+        df.insert(3, "Shared co-authors", [len(rec.shared_coauthors(i, j)) for j in top])
+    return df, top
 
 
 if not (ART / "meta.json").exists():
@@ -227,9 +274,13 @@ for tab, (label, (method, desc)) in zip(tabs, METHODS.items()):
             if len(top) < k:
                 st.caption(f"Showing {len(top)} of {k}: the other candidates scored below "
                            f"{MIN_REL_SCORE:.0%} of the best match, so they are hidden as weak evidence.")
-            j = st.selectbox("Preview a recommended author's recent papers", top, key=f"preview_{method}",
+            j = st.selectbox("Pick a recommended author for details", top, key=f"preview_{method}",
                              format_func=lambda x: f"{authors.at[x, 'display_name']}  ·  {topic_names(authors.at[x, 'top_cats'])}")
-            show_papers(recent, j)
+            if method == "graph":
+                with st.expander("How is this score computed? (Adamic-Adar breakdown)", expanded=True):
+                    show_aa_details(rec, authors, i, j, table, top)
+            with st.expander("Recent papers of this author", expanded=method != "graph"):
+                show_papers(recent, j)
             if method in ("graph", "graph_rw"):
                 with st.expander("Show the co-author network behind the top 5", expanded=True):
                     st.caption("Purple = you · Amber = co-authors on the way (fewer co-authors = stronger "
