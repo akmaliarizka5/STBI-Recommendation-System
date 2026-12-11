@@ -11,7 +11,8 @@ new collaborators appear in the top K. Existing co-authors are never counted.
 Primary metric: Recall@10. Also reported: NDCG@10, HitRate@10, Recall@20, MRR, per bucket:
   cold   = 0 co-authors in training      sparse = 1-4      warm = 5+
 
-Significance (eval_meta.json -> "significance"): hybrid_rw vs graph_rw on the SAME query authors,
+Significance (eval_meta.json -> "significance"): hybrid_rw vs graph_rw / graph / cf on the SAME query
+authors,
 paired Wilcoxon signed-rank test on per-author Recall@10 plus a 95% bootstrap confidence interval of the
 mean difference. A gain counts as real when p < 0.05 and the interval does not contain 0.
 
@@ -32,6 +33,8 @@ import config as C
 from models import author_paper_matrix, build_adjacency, fit_all
 
 EVAL_METHODS = ("content", "cf", "graph", "graph_rw", "hybrid_rw", "popularity")
+NEW_METHODS = ("hybrid_rw",)                      # compared against the earlier methods below
+BASELINES = ("graph_rw", "graph", "cf")
 
 
 def bucket(deg):
@@ -102,14 +105,17 @@ def main(T=None, test_years=C.TEST_YEARS, min_papers=C.MIN_AUTHOR_PAPERS, n_quer
 
     rows = []
     kmax = max(ks)
+    active = rec.active_mask().astype(bool)
+    kept, total = 0, 0
     for i in queries:
         relevant = set(new.indices[new.indptr[i]:new.indptr[i + 1]])
+        kept += int(active[list(relevant)].sum()); total += len(relevant)
         b = bucket(int(rec.degree[i]))
         for m in EVAL_METHODS:
             top, _ = rec.recommend(i, m, kmax)
             rows.append({"method": m, "bucket": b, **ranking_metrics(list(top), relevant, ks)})
     df = pd.DataFrame(rows)
-    sig = [paired_test(df, "hybrid_rw", m, metric) for m in ("graph_rw", "graph", "cf")
+    sig = [paired_test(df, a, m, metric) for a in NEW_METHODS for m in BASELINES
            for metric in ("recall@10", "ndcg@10")]
 
     metric_cols = [c for c in df.columns if c not in ("method", "bucket")]
@@ -127,16 +133,22 @@ def main(T=None, test_years=C.TEST_YEARS, min_papers=C.MIN_AUTHOR_PAPERS, n_quer
             "universe_authors": len(authors), "train_edges": int(A.nnz // 2),
             "authors_with_truth": int(len(has_truth)), "queries": int(len(queries)),
             "buckets": df[df["method"] == "content"]["bucket"].value_counts().to_dict(),
-            "hybrid_rw": {"beta": C.HY_BETA, "seeds": C.HY_SEEDS, "deg0": C.HY_DEG0},
+            "hybrid_rw": {"beta": C.HY_BETA, "seeds": C.HY_SEEDS, "deg0": C.HY_DEG0,
+                          "half_life": C.TIME_HALF_LIFE, "active_years": C.ACTIVE_YEARS,
+                          "active_authors_share": round(float(active.mean()), 4),
+                          # share of the real new co-authors that the activity filter keeps (should be ~1)
+                          "true_new_coauthors_kept_by_filter": round(kept / max(total, 1), 4)},
             "significance": sig,
             "minutes": round((time.time() - t0) / 60, 1)}
     (report_dir / "eval_meta.json").write_text(json.dumps(meta, indent=2))
 
     show = result.pivot(index="method", columns="bucket", values="recall@10")
     print("\nRecall@10 by method and bucket:\n" + show.to_string())
-    print("\nhybrid_rw vs baselines (paired over the same authors):")
+    print(f"\nhybrid_rw activity filter: {active.mean():.1%} of authors are active and "
+          f"{kept / max(total, 1):.1%} of the true new co-authors are kept")
+    print("\nNew methods vs earlier methods (paired over the same authors):")
     for t in sig:
-        print(f"  {t['metric']:<10} vs {t['b']:<9} {t['mean_a']:.4f} vs {t['mean_b']:.4f} "
+        print(f"  {t['a']:<9} {t['metric']:<10} vs {t['b']:<9} {t['mean_a']:.4f} vs {t['mean_b']:.4f} "
               f"({t['relative_gain_pct']:+.1f}%)  95% CI of diff {t['ci95']}  Wilcoxon p={t['wilcoxon_p']:.2g}")
     print(f"\nSaved {report_dir / 'metrics.csv'}")
 

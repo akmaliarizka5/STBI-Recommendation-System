@@ -10,8 +10,14 @@ All models work on the same author universe (row i = one author):
               co-author lists; score(c) = sum over neighbours u of sim(a, u) * [u worked with c]
   graph       Adamic-Adar: sum over shared co-authors z of 1 / log(degree(z))            [graph]
   graph_rw    random walk with restart (personalized PageRank) from the author           [graph, random walk]
-  hybrid_rw   Hybrid RWR: graph_rw whose restart is shared between the author (1 - beta)   [hybrid: content + graph]
-              and the author's most text-similar authors (beta), i.e. topic-sensitive personalized PageRank.
+  hybrid_rw   Hybrid RWR: graph_rw with three changes against sparsity / repeat collaboration  [hybrid]
+              1. content-seeded restart: the restart is shared between the author (1 - beta) and the
+                 author's most text-similar authors (beta), i.e. topic-sensitive personalized PageRank
+              2. time-decayed edges: every shared paper counts 0.5 ** (age / TIME_HALF_LIFE), so the walker
+                 follows recent collaborations instead of long-standing or long-ago ties
+              3. activity filter: only authors with a paper in the last ACTIVE_YEARS of the data can be
+                 recommended (people who stopped publishing cannot become new co-authors)
+              With beta = 0, TIME_HALF_LIFE = None and ACTIVE_YEARS = None it is exactly graph_rw.
               Score = probability mass that reaches a candidate by walking a co-authorship edge (teleport
               mass excluded), so text-similar authors act as starting points, not as recommendations.
               beta adapts to sparsity: full beta up to HY_DEG0 co-authors, then beta * HY_DEG0 / degree, so
@@ -53,6 +59,14 @@ def build_adjacency(X):
     return A.astype(np.float32)
 
 
+def time_weighted_adjacency(X, paper_years, ref_year, half_life):
+    """hybrid_rw edges: W[a, b] = sum over shared papers p of 0.5 ** ((ref_year - year_p) / half_life).
+    X is scaled by sqrt(weight) on both sides, so X_w X_w^T sums the weight once per shared paper."""
+    age = np.clip(ref_year - np.asarray(paper_years, np.float64), 0, None)
+    w = 0.5 ** (age / half_life)
+    return build_adjacency((X @ sp.diags(np.sqrt(w).astype(np.float32))).tocsr())
+
+
 # ---------------------------------------------------------------------------------- fitting
 def fit_content(papers, X, dim, max_features, min_df, seed):
     """papers must be ordered like X's columns. Returns L2-normalised author vectors (N x dim)."""
@@ -75,7 +89,8 @@ def fit_content(papers, X, dim, max_features, min_df, seed):
 class Recommender:
     def __init__(self, A, content_emb, popularity, k_neighbors=50,
                  rw_alpha=0.3, rw_steps=10, rw_weighted=False, rw_degree_norm=0.0,
-                 hy_beta=0.2, hy_seeds=20, hy_deg0=4):
+                 hy_beta=0.2, hy_seeds=20, hy_deg0=4,
+                 W_time=None, last_year=None, ref_year=None, active_years=None):
         self.B = A.tocsr().astype(np.float32)
         self.B.data[:] = 1.0
         deg = np.diff(self.B.indptr)
@@ -91,6 +106,10 @@ class Recommender:
         self.rw_alpha, self.rw_steps = rw_alpha, rw_steps
         self.rw_weighted, self.rw_degree_norm = rw_weighted, rw_degree_norm
         self.hy_beta, self.hy_seeds, self.hy_deg0 = hy_beta, hy_seeds, hy_deg0  # hybrid_rw settings
+        # hybrid_rw settings: time-decayed edges (None = plain shared-paper counts) + activity filter
+        self.Wt = W_time.tocsr().astype(np.float32) if W_time is not None else self.W
+        self.last_year = np.asarray(last_year) if last_year is not None else None
+        self.ref_year, self.active_years = ref_year, active_years
         self._PT = {}                                  # cached transition matrices (transposed)
 
     def neighbors(self, i):
@@ -146,24 +165,36 @@ class Recommender:
             # Without this, the teleport mass alone puts the text-similar seeds on top and the list collapses
             # into the content baseline; now seeds are starting points and their co-authors get recommended.
             # (For beta = 0 the subtracted mass sits on author i only, who is never recommended -> = graph_rw.)
-            p = self._random_walk(i, restart)
+            p = self._random_walk(i, restart, kind="time")
             if self.rw_degree_norm > 0:
                 restart = restart / np.maximum(self.degree, 1).astype(np.float32) ** self.rw_degree_norm
-            return np.maximum(p - self.rw_alpha * restart, 0)
+            return np.maximum(p - self.rw_alpha * restart, 0) * self.active_mask()
         if method == "popularity":
             return self.pop.copy()
         raise ValueError(f"unknown method {method!r}")
 
+    def set_time_edges(self, W_time):
+        """Swap the edges hybrid_rw walks on (tune_hybrid.py); None = plain shared-paper counts."""
+        self.Wt = W_time.tocsr().astype(np.float32) if W_time is not None else self.W
+        self._PT.pop("time", None)
+
+    def active_mask(self):
+        """1 for authors with a paper in the last active_years years up to ref_year, else 0 (hybrid_rw)."""
+        if self.last_year is None or not self.active_years:
+            return np.ones(self.n, np.float32)
+        return (self.last_year > self.ref_year - self.active_years).astype(np.float32)
+
     def _transition_T(self, weighted):
-        """P^T where P[u, v] = probability of stepping from u to v (row-normalised edge weights)."""
+        """P^T where P[u, v] = probability of stepping from u to v (row-normalised edge weights).
+        weighted: False = every co-author equal, True = number of shared papers, "time" = time-decayed."""
         if weighted not in self._PT:
-            M = self.W.copy() if weighted else self.B.copy()
+            M = (self.Wt if weighted == "time" else self.W if weighted else self.B).copy()
             out = np.asarray(M.sum(axis=1)).ravel()
             inv = np.divide(1.0, out, out=np.zeros_like(out), where=out > 0)
             self._PT[weighted] = (sp.diags(inv.astype(np.float32)) @ M).T.tocsr()
         return self._PT[weighted]
 
-    def _random_walk(self, i, restart=None):
+    def _random_walk(self, i, restart=None, kind=None):
         """Random walk with restart (personalized PageRank), computed by power iteration.
 
         A walker starts at author i. At every step it either jumps back to i (probability alpha)
@@ -175,8 +206,9 @@ class Recommender:
 
         restart (hybrid_rw): where the walker jumps back to, a distribution over authors. None = author i
         only, which is exactly graph_rw.
+        kind (hybrid_rw): which edge weights to walk on; None = rw_weighted (graph_rw), "time" = time-decayed.
         """
-        PT = self._transition_T(self.rw_weighted)
+        PT = self._transition_T(self.rw_weighted if kind is None else kind)
         a = self.rw_alpha
         if restart is None:
             restart = np.zeros(self.n, np.float32)
@@ -210,7 +242,7 @@ class Recommender:
         return top, s[top]
 
 
-def fit_all(papers, authorship, min_papers, cfg):
+def fit_all(papers, authorship, min_papers, cfg, with_content=True):
     """Build universe + matrices + all models. Returns (authors, Recommender, parts dict)."""
     authors = select_authors(authorship, min_papers)
     aidx = {a: i for i, a in enumerate(authors)}
@@ -219,10 +251,20 @@ def fit_all(papers, authorship, min_papers, cfg):
     pidx = {p: i for i, p in enumerate(papers["paper_id"])}
     X = author_paper_matrix(au, aidx, pidx)
     A = build_adjacency(X)
+    ref_year = int(papers["year"].max())                   # "now" = last year of the (training) data
+    Wt = (time_weighted_adjacency(X, papers["year"].to_numpy(), ref_year, cfg.TIME_HALF_LIFE)
+          if cfg.TIME_HALF_LIFE else None)
+    last_year = (au.assign(idx=au["author_id"].map(aidx)).groupby("idx")["year"].max()
+                 .reindex(range(len(authors))).to_numpy())
     print(f"  universe: {len(authors):,} authors, {len(papers):,} papers, {A.nnz // 2:,} co-author edges")
-    print("  fitting content-based (TF-IDF + SVD) ...", flush=True)
-    E = fit_content(papers, X, cfg.CONTENT_DIM, cfg.TFIDF_MAX_FEATURES, cfg.TFIDF_MIN_DF, cfg.SEED)
+    if with_content:
+        print("  fitting content-based (TF-IDF + SVD) ...", flush=True)
+        E = fit_content(papers, X, cfg.CONTENT_DIM, cfg.TFIDF_MAX_FEATURES, cfg.TFIDF_MIN_DF, cfg.SEED)
+    else:
+        E = np.zeros((len(authors), 1), np.float32)     # tune_time.py: graph only, much faster
     pop = np.asarray(X.sum(axis=1)).ravel()
     rec = Recommender(A, E, pop, cfg.CF_NEIGHBORS, cfg.RW_ALPHA, cfg.RW_STEPS, cfg.RW_WEIGHTED, cfg.RW_DEGREE_NORM,
-                      cfg.HY_BETA, cfg.HY_SEEDS, cfg.HY_DEG0)                     # kNN needs no training
-    return authors, rec, {"X": X, "A": A, "E": E, "papers": papers, "aidx": aidx}
+                      cfg.HY_BETA, cfg.HY_SEEDS, cfg.HY_DEG0,
+                      Wt, last_year, ref_year, cfg.ACTIVE_YEARS)                  # kNN needs no training
+    return authors, rec, {"X": X, "A": A, "Wt": Wt, "E": E, "papers": papers, "aidx": aidx,
+                          "last_year": last_year, "ref_year": ref_year}

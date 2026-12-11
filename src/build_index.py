@@ -5,7 +5,8 @@ Outputs (artifacts/):
   authors.parquet        idx, author_id, display_name, n_papers, first_year, last_year, top_cats
   recent_papers.parquet  idx, paper_id, year               (3 latest papers per author)
   paper_text.parquet     paper_id, title, abstract         (abstract shortened, each paper once)
-  adjacency.npz          author x author co-authorship (sparse)
+  adjacency.npz          author x author co-authorship (sparse, weight = shared papers)
+  adjacency_time.npz     author x author time-decayed co-authorship (Hybrid RWR; only if TIME_HALF_LIFE is set)
   content_emb.npy        author vectors, content-based   (float16)
   meta.json
 
@@ -62,12 +63,18 @@ def main(min_papers=C.MIN_AUTHOR_PAPERS, data_dir=C.DATA_DIR, art_dir=C.ART_DIR)
     recent.to_parquet(art_dir / "recent_papers.parquet", index=False)
     text.to_parquet(art_dir / "paper_text.parquet", index=False)
     sp.save_npz(art_dir / "adjacency.npz", parts["A"].astype(np.float32), compressed=True)
+    if parts["Wt"] is not None:
+        sp.save_npz(art_dir / "adjacency_time.npz", parts["Wt"].astype(np.float32), compressed=True)
+    elif (art_dir / "adjacency_time.npz").exists():
+        (art_dir / "adjacency_time.npz").unlink()              # time decay switched off: do not load a stale one
     np.save(art_dir / "content_emb.npy", parts["E"].astype(np.float16))
     meta = {"built_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             "n_authors": len(authors), "n_papers": int(len(parts["papers"])),
             "n_edges": int(parts["A"].nnz // 2), "min_author_papers": min_papers,
             "years": [int(au["year"].min()), int(au["year"].max())],
-            "content_dim": int(parts["E"].shape[1]), "cf_neighbors": C.CF_NEIGHBORS}
+            "content_dim": int(parts["E"].shape[1]), "cf_neighbors": C.CF_NEIGHBORS,
+            "ref_year": int(parts["ref_year"]), "time_half_life": C.TIME_HALF_LIFE,
+            "active_years": C.ACTIVE_YEARS}
     (art_dir / "meta.json").write_text(json.dumps(meta, indent=2))
 
     print("\nArtifact sizes:")

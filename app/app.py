@@ -29,10 +29,12 @@ METHODS = {
     "Graph-based (random walk)": ("graph_rw", "Random walk with restart: a walker starts at you, moves along "
                                               "co-authorship links and often jumps back to you; authors it visits "
                                               "most are recommended. Reaches people 3+ steps away."),
-    "Hybrid RWR (content + graph)": ("hybrid_rw", "The same random walk, but when the walker jumps back it sometimes "
-                                                  "lands on authors who write about the same topics as you instead of "
-                                                  "on you. Helps authors with few co-authors: the walk also explores "
-                                                  "the networks of topically similar researchers."),
+    "Hybrid RWR (content + graph)": ("hybrid_rw", "The same random walk with three changes: (1) when the walker "
+                                                  "jumps back it sometimes lands on authors who write about the same "
+                                                  "topics as you, so authors with few co-authors also explore the "
+                                                  "networks of topically similar researchers; (2) recent "
+                                                  "collaborations weigh more than old ones; (3) only authors who "
+                                                  "published recently are recommended."),
 }
 
 # arXiv only stores the codes; names from the official arXiv Computer Science taxonomy
@@ -70,10 +72,13 @@ def load():
         recent = recent.merge(pd.read_parquet(ART / "paper_text.parquet"), on="paper_id", how="left")
     recent["abstract"] = recent["abstract"] if "abstract" in recent else ""   # artifacts built before abstracts
     meta = json.loads((ART / "meta.json").read_text())
+    W_time = sp.load_npz(ART / "adjacency_time.npz") if (ART / "adjacency_time.npz").exists() else None
     rec = Recommender(sp.load_npz(ART / "adjacency.npz"),
                       np.load(ART / "content_emb.npy").astype(np.float32),
                       authors["n_papers"].to_numpy(), meta.get("cf_neighbors", 50),
-                      C.RW_ALPHA, C.RW_STEPS, C.RW_WEIGHTED, C.RW_DEGREE_NORM, C.HY_BETA, C.HY_SEEDS, C.HY_DEG0)
+                      C.RW_ALPHA, C.RW_STEPS, C.RW_WEIGHTED, C.RW_DEGREE_NORM, C.HY_BETA, C.HY_SEEDS, C.HY_DEG0,
+                      W_time, authors["last_year"].to_numpy(), meta.get("ref_year", meta["years"][1]),
+                      meta.get("active_years", C.ACTIVE_YEARS))
     authors["search"] = (authors["display_name"] + " " + authors["author_id"]).str.lower()
     return authors, recent, rec, meta
 
