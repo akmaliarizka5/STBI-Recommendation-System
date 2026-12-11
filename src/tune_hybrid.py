@@ -15,12 +15,14 @@ Same split as tune_graph.py, so the final test years of evaluate.py are never us
   tune_hybrid.py (tuning):     train <= T-N          valid T-N+1 .. T
 
 Output: reports/hybrid_tuning.csv (one row per setting, in the order tried). graph_tuning.csv is not touched.
+With --write-config the best values are also written into src/config.py (used by the Colab notebook).
 
 Usage:
   python src/tune_hybrid.py --data /content/drive/MyDrive/.../coauthor-data
   python src/tune_hybrid.py --data ... --half-lives 2 4 8 --active 2 3 5 --betas 0.05 0.1 0.2 --n-queries 500
+  python src/tune_hybrid.py --data ... --write-config     # also put the best values into src/config.py
 """
-import argparse, sys, time
+import argparse, re, sys, time
 from itertools import product
 from pathlib import Path
 
@@ -35,9 +37,20 @@ from models import author_paper_matrix, build_adjacency, fit_all, time_weighted_
 OFF = 0   # on the command line, 0 means "off" (None) for --half-lives and --active
 
 
+def write_config(values, path=Path(__file__).resolve().parent / "config.py"):
+    """Replace the value of NAME = ... lines in config.py, keeping each line's comment."""
+    text = path.read_text(encoding="utf-8")
+    for name, value in values.items():
+        pattern = re.compile(rf"^({name}\s*=\s*)(\S+)", re.M)
+        assert len(pattern.findall(text)) == 1, f"{name} not found exactly once in {path}"
+        text = pattern.sub(lambda m: m.group(1) + repr(value), text)
+    path.write_text(text, encoding="utf-8")
+    print(f"Wrote the best values into {path}")
+
+
 def main(data_dir, T=None, test_years=C.TEST_YEARS, min_papers=C.MIN_AUTHOR_PAPERS, n_queries=1000,
          half_lives=(None, 2.0, 4.0, 8.0), actives=(None, 2, 3, 5), betas=(0.0, 0.05, 0.1, 0.2),
-         seeds=(20,), deg0s=(4, 10_000), report_dir=C.REPORT_DIR, k=10):
+         seeds=(20,), deg0s=(4, 10_000), report_dir=C.REPORT_DIR, k=10, update_config=False):
     papers = pd.read_parquet(Path(data_dir) / "papers.parquet")
     au = pd.read_parquet(Path(data_dir) / "authorship.parquet")
     final_T = int(au["year"].max()) - test_years
@@ -108,7 +121,12 @@ def main(data_dir, T=None, test_years=C.TEST_YEARS, min_papers=C.MIN_AUTHOR_PAPE
     best = content[(beta, n_seeds, deg0)]
     print(f"\nBest Hybrid RWR: TIME_HALF_LIFE = {hl}, ACTIVE_YEARS = {act}, HY_BETA = {beta}, "
           f"HY_SEEDS = {n_seeds}, HY_DEG0 = {deg0}  ->  recall@{k} {best:.4f} (graph_rw: {ref:.4f})")
-    print("-> put these values in src/config.py, then run evaluate.py for the final numbers.")
+    if update_config:
+        write_config({"TIME_HALF_LIFE": None if hl is None else float(hl),
+                      "ACTIVE_YEARS": None if act is None else int(act), "HY_BETA": float(beta),
+                      "HY_SEEDS": int(n_seeds), "HY_DEG0": int(deg0)})
+    else:
+        print("-> put these values in src/config.py (or rerun with --write-config), then run evaluate.py.")
     print(f"Saved {report_dir / 'hybrid_tuning.csv'}")
 
 
@@ -124,7 +142,8 @@ if __name__ == "__main__":
     ap.add_argument("--betas", type=float, nargs="+", default=[0.0, 0.05, 0.1, 0.2])
     ap.add_argument("--seeds", type=int, nargs="+", default=[20])
     ap.add_argument("--deg0s", type=int, nargs="+", default=[4, 10_000], help="10000 = same beta for everyone")
+    ap.add_argument("--write-config", action="store_true", help="write the best values into src/config.py")
     a = ap.parse_args()
     main(a.data, a.T, a.test_years, a.min_papers, a.n_queries,
          tuple(h or None for h in a.half_lives), tuple(x or None for x in a.active),
-         tuple(a.betas), tuple(a.seeds), tuple(a.deg0s))
+         tuple(a.betas), tuple(a.seeds), tuple(a.deg0s), update_config=a.write_config)
