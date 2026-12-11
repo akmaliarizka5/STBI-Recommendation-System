@@ -31,6 +31,12 @@ RW_STEPS = 10                     # power-iteration steps (walk length considere
 RW_WEIGHTED = True               # True = step more often to co-authors you share many papers with
 RW_DEGREE_NORM = 0.0              # divide score by degree^x to push down hubs (0 = off, 0.5 / 1 = stronger)
 
+# Hybrid RWR (hybrid_rw) = graph_rw (same alpha / steps / edge weights) + content-seeded restart.
+# Tune with src/tune_hybrid.py (validation split), then copy the best values here.
+HY_BETA = 0.2                     # share of the restart mass sent to text-similar authors (cold authors: always 1)
+HY_DEG0 = 4                       # full HY_BETA up to this many co-authors (= 'sparse' bucket), then HY_BETA * HY_DEG0 / degree
+HY_SEEDS = 20                     # how many most text-similar authors share that restart mass
+
 # --- Evaluation ------------------------------------------------------------------------------
 TEST_YEARS = 2                    # last N years are the test window
 N_QUERIES = 3000                  # sampled query authors for evaluation

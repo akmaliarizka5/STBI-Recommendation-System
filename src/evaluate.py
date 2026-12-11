@@ -11,6 +11,10 @@ new collaborators appear in the top K. Existing co-authors are never counted.
 Primary metric: Recall@10. Also reported: NDCG@10, HitRate@10, Recall@20, MRR, per bucket:
   cold   = 0 co-authors in training      sparse = 1-4      warm = 5+
 
+Significance (eval_meta.json -> "significance"): hybrid_rw vs graph_rw on the SAME query authors,
+paired Wilcoxon signed-rank test on per-author Recall@10 plus a 95% bootstrap confidence interval of the
+mean difference. A gain counts as real when p < 0.05 and the interval does not contain 0.
+
 Outputs: reports/metrics.csv, reports/eval_meta.json
 
 Usage:
@@ -27,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as C
 from models import author_paper_matrix, build_adjacency, fit_all
 
-EVAL_METHODS = ("content", "cf", "graph", "graph_rw", "popularity")
+EVAL_METHODS = ("content", "cf", "graph", "graph_rw", "hybrid_rw", "popularity")
 
 
 def bucket(deg):
@@ -47,6 +51,24 @@ def ranking_metrics(ranked, relevant, ks):
     first = np.flatnonzero(hits)
     out["mrr"] = 1.0 / (first[0] + 1) if len(first) else 0.0
     return out
+
+
+def paired_test(df, a, b, metric="recall@10", n_boot=10_000, seed=C.SEED):
+    """Is method a better than method b on the same queries? Wilcoxon signed-rank + bootstrap 95% CI."""
+    from scipy.stats import wilcoxon
+    x = df.loc[df["method"] == a, metric].to_numpy()
+    y = df.loc[df["method"] == b, metric].to_numpy()
+    d = x - y
+    rng = np.random.default_rng(seed)
+    boot = np.concatenate([rng.choice(d, (1000, len(d)), replace=True).mean(axis=1)
+                           for _ in range(n_boot // 1000)])                 # in chunks: low memory
+    p = float(wilcoxon(x, y).pvalue) if np.any(d != 0) else 1.0
+    return {"metric": metric, "a": a, "b": b, "mean_a": round(float(x.mean()), 4),
+            "mean_b": round(float(y.mean()), 4), "mean_diff": round(float(d.mean()), 4),
+            "relative_gain_pct": round(100 * float(d.mean()) / max(float(y.mean()), 1e-12), 1),
+            "ci95": [round(float(np.percentile(boot, 2.5)), 4), round(float(np.percentile(boot, 97.5)), 4)],
+            "wilcoxon_p": p, "authors_better": int((d > 0).sum()), "authors_worse": int((d < 0).sum()),
+            "authors_tied": int((d == 0).sum())}
 
 
 def main(T=None, test_years=C.TEST_YEARS, min_papers=C.MIN_AUTHOR_PAPERS, n_queries=C.N_QUERIES,
@@ -87,6 +109,8 @@ def main(T=None, test_years=C.TEST_YEARS, min_papers=C.MIN_AUTHOR_PAPERS, n_quer
             top, _ = rec.recommend(i, m, kmax)
             rows.append({"method": m, "bucket": b, **ranking_metrics(list(top), relevant, ks)})
     df = pd.DataFrame(rows)
+    sig = [paired_test(df, "hybrid_rw", m, metric) for m in ("graph_rw", "graph", "cf")
+           for metric in ("recall@10", "ndcg@10")]
 
     metric_cols = [c for c in df.columns if c not in ("method", "bucket")]
     overall = df.groupby("method")[metric_cols].mean().assign(bucket="all")
@@ -103,11 +127,17 @@ def main(T=None, test_years=C.TEST_YEARS, min_papers=C.MIN_AUTHOR_PAPERS, n_quer
             "universe_authors": len(authors), "train_edges": int(A.nnz // 2),
             "authors_with_truth": int(len(has_truth)), "queries": int(len(queries)),
             "buckets": df[df["method"] == "content"]["bucket"].value_counts().to_dict(),
+            "hybrid_rw": {"beta": C.HY_BETA, "seeds": C.HY_SEEDS, "deg0": C.HY_DEG0},
+            "significance": sig,
             "minutes": round((time.time() - t0) / 60, 1)}
     (report_dir / "eval_meta.json").write_text(json.dumps(meta, indent=2))
 
     show = result.pivot(index="method", columns="bucket", values="recall@10")
     print("\nRecall@10 by method and bucket:\n" + show.to_string())
+    print("\nhybrid_rw vs baselines (paired over the same authors):")
+    for t in sig:
+        print(f"  {t['metric']:<10} vs {t['b']:<9} {t['mean_a']:.4f} vs {t['mean_b']:.4f} "
+              f"({t['relative_gain_pct']:+.1f}%)  95% CI of diff {t['ci95']}  Wilcoxon p={t['wilcoxon_p']:.2g}")
     print(f"\nSaved {report_dir / 'metrics.csv'}")
 
 

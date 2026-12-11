@@ -10,6 +10,13 @@ All models work on the same author universe (row i = one author):
               co-author lists; score(c) = sum over neighbours u of sim(a, u) * [u worked with c]
   graph       Adamic-Adar: sum over shared co-authors z of 1 / log(degree(z))            [graph]
   graph_rw    random walk with restart (personalized PageRank) from the author           [graph, random walk]
+  hybrid_rw   Hybrid RWR: graph_rw whose restart is shared between the author (1 - beta)   [hybrid: content + graph]
+              and the author's most text-similar authors (beta), i.e. topic-sensitive personalized PageRank.
+              Score = probability mass that reaches a candidate by walking a co-authorship edge (teleport
+              mass excluded), so text-similar authors act as starting points, not as recommendations.
+              beta adapts to sparsity: full beta up to HY_DEG0 co-authors, then beta * HY_DEG0 / degree, so
+              well-connected authors stay close to graph_rw; cold authors (no co-authors, where graph_rw has
+              nothing) restart only at their text-similar authors.
   popularity  most prolific authors (evaluation reference only)
 """
 import re
@@ -67,7 +74,8 @@ def fit_content(papers, X, dim, max_features, min_df, seed):
 # ------------------------------------------------------------------------------- recommending
 class Recommender:
     def __init__(self, A, content_emb, popularity, k_neighbors=50,
-                 rw_alpha=0.3, rw_steps=10, rw_weighted=False, rw_degree_norm=0.0):
+                 rw_alpha=0.3, rw_steps=10, rw_weighted=False, rw_degree_norm=0.0,
+                 hy_beta=0.2, hy_seeds=20, hy_deg0=4):
         self.B = A.tocsr().astype(np.float32)
         self.B.data[:] = 1.0
         deg = np.diff(self.B.indptr)
@@ -82,6 +90,7 @@ class Recommender:
         self.W = A.tocsr().astype(np.float32)          # weighted edges: number of shared papers
         self.rw_alpha, self.rw_steps = rw_alpha, rw_steps
         self.rw_weighted, self.rw_degree_norm = rw_weighted, rw_degree_norm
+        self.hy_beta, self.hy_seeds, self.hy_deg0 = hy_beta, hy_seeds, hy_deg0  # hybrid_rw settings
         self._PT = {}                                  # cached transition matrices (transposed)
 
     def neighbors(self, i):
@@ -89,6 +98,27 @@ class Recommender:
 
     def shared_coauthors(self, i, j):
         return np.intersect1d(self.neighbors(i), self.neighbors(j), assume_unique=True)
+
+    def content_seeds(self, i):
+        """hybrid_rw: the hy_seeds authors most similar to i by text, and their share of the restart (sum 1)."""
+        sim = self.E @ self.E[i]
+        sim[i] = -np.inf
+        k = min(self.hy_seeds, self.n - 1)
+        idx = np.argpartition(-sim, k - 1)[:k]
+        idx = idx[sim[idx] > 0]
+        w = sim[idx].astype(np.float32)
+        return idx, (w / w.sum() if len(idx) else w)
+
+    def restart_beta(self, i):
+        """Share of restart mass on text-similar authors, adapted to how sparse the author is:
+          cold   (0 co-authors)          1.0   nothing to walk from, text is the only evidence
+          sparse (<= hy_deg0 co-authors) hy_beta
+          others                         hy_beta * hy_deg0 / degree   -> fades towards plain graph_rw
+        """
+        d = int(self.degree[i])
+        if d == 0:
+            return 1.0
+        return self.hy_beta * min(1.0, self.hy_deg0 / d)
 
     def scores(self, i, method):
         if method == "content":
@@ -106,6 +136,20 @@ class Recommender:
             return self._spread(nb, self.aa_w[nb])
         if method == "graph_rw":
             return self._random_walk(i)
+        if method == "hybrid_rw":
+            seeds, w = self.content_seeds(i)
+            beta = self.restart_beta(i) if len(seeds) else 0.0
+            restart = np.zeros(self.n, np.float32)
+            restart[i] = 1.0 - beta
+            restart[seeds] += beta * w
+            # score = mass that ARRIVES BY WALKING an edge, (1 - alpha) * P^T p = p - alpha * restart.
+            # Without this, the teleport mass alone puts the text-similar seeds on top and the list collapses
+            # into the content baseline; now seeds are starting points and their co-authors get recommended.
+            # (For beta = 0 the subtracted mass sits on author i only, who is never recommended -> = graph_rw.)
+            p = self._random_walk(i, restart)
+            if self.rw_degree_norm > 0:
+                restart = restart / np.maximum(self.degree, 1).astype(np.float32) ** self.rw_degree_norm
+            return np.maximum(p - self.rw_alpha * restart, 0)
         if method == "popularity":
             return self.pop.copy()
         raise ValueError(f"unknown method {method!r}")
@@ -119,7 +163,7 @@ class Recommender:
             self._PT[weighted] = (sp.diags(inv.astype(np.float32)) @ M).T.tocsr()
         return self._PT[weighted]
 
-    def _random_walk(self, i):
+    def _random_walk(self, i, restart=None):
         """Random walk with restart (personalized PageRank), computed by power iteration.
 
         A walker starts at author i. At every step it either jumps back to i (probability alpha)
@@ -128,14 +172,18 @@ class Recommender:
         walker visits j in the long run: many short paths from i to j -> high score. Unlike Adamic-Adar
         it reaches authors 3+ steps away. Optionally divide by degree^rw_degree_norm so very well
         connected hubs, which every walk passes through, do not dominate the list.
+
+        restart (hybrid_rw): where the walker jumps back to, a distribution over authors. None = author i
+        only, which is exactly graph_rw.
         """
         PT = self._transition_T(self.rw_weighted)
         a = self.rw_alpha
-        p = np.zeros(self.n, np.float32)
-        p[i] = 1.0
+        if restart is None:
+            restart = np.zeros(self.n, np.float32)
+            restart[i] = 1.0
+        p = restart.copy()
         for _ in range(self.rw_steps):
-            p = (1 - a) * (PT @ p)
-            p[i] += a
+            p = (1 - a) * (PT @ p) + a * restart
         if self.rw_degree_norm > 0:
             p = p / np.maximum(self.degree, 1).astype(np.float32) ** self.rw_degree_norm
         return p
@@ -175,5 +223,6 @@ def fit_all(papers, authorship, min_papers, cfg):
     print("  fitting content-based (TF-IDF + SVD) ...", flush=True)
     E = fit_content(papers, X, cfg.CONTENT_DIM, cfg.TFIDF_MAX_FEATURES, cfg.TFIDF_MIN_DF, cfg.SEED)
     pop = np.asarray(X.sum(axis=1)).ravel()
-    rec = Recommender(A, E, pop, cfg.CF_NEIGHBORS, cfg.RW_ALPHA, cfg.RW_STEPS, cfg.RW_WEIGHTED, cfg.RW_DEGREE_NORM)                     # kNN needs no training
+    rec = Recommender(A, E, pop, cfg.CF_NEIGHBORS, cfg.RW_ALPHA, cfg.RW_STEPS, cfg.RW_WEIGHTED, cfg.RW_DEGREE_NORM,
+                      cfg.HY_BETA, cfg.HY_SEEDS, cfg.HY_DEG0)                     # kNN needs no training
     return authors, rec, {"X": X, "A": A, "E": E, "papers": papers, "aidx": aidx}

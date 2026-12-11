@@ -29,6 +29,10 @@ METHODS = {
     "Graph-based (random walk)": ("graph_rw", "Random walk with restart: a walker starts at you, moves along "
                                               "co-authorship links and often jumps back to you; authors it visits "
                                               "most are recommended. Reaches people 3+ steps away."),
+    "Hybrid RWR (content + graph)": ("hybrid_rw", "The same random walk, but when the walker jumps back it sometimes "
+                                                  "lands on authors who write about the same topics as you instead of "
+                                                  "on you. Helps authors with few co-authors: the walk also explores "
+                                                  "the networks of topically similar researchers."),
 }
 
 # arXiv only stores the codes; names from the official arXiv Computer Science taxonomy
@@ -69,12 +73,29 @@ def load():
     rec = Recommender(sp.load_npz(ART / "adjacency.npz"),
                       np.load(ART / "content_emb.npy").astype(np.float32),
                       authors["n_papers"].to_numpy(), meta.get("cf_neighbors", 50),
-                      C.RW_ALPHA, C.RW_STEPS, C.RW_WEIGHTED, C.RW_DEGREE_NORM)
+                      C.RW_ALPHA, C.RW_STEPS, C.RW_WEIGHTED, C.RW_DEGREE_NORM, C.HY_BETA, C.HY_SEEDS, C.HY_DEG0)
     authors["search"] = (authors["display_name"] + " " + authors["author_id"]).str.lower()
     return authors, recent, rec, meta
 
 
-def explain(rec, authors, i, j, method):
+def explain_hybrid(rec, authors, i, j, seeds):
+    """Why Hybrid RWR found j: a shared co-author, a topic match, or a co-author of a topic match."""
+    names = authors["display_name"].to_numpy()
+    shared = rec.shared_coauthors(i, j)
+    if len(shared):
+        more = f" (+{len(shared) - 3})" if len(shared) > 3 else ""
+        return f"Shared co-authors: {', '.join(names[shared[:3]])}{more}"
+    if j in set(seeds):
+        return "Writes about very similar topics (text match)"
+    via = np.intersect1d(seeds, rec.neighbors(j), assume_unique=True)
+    if len(via):
+        return f"Co-author of {names[via[0]]}, who writes about similar topics"
+    return "Reached through longer paths in the co-author network"
+
+
+def explain(rec, authors, i, j, method, seeds=None):
+    if method == "hybrid_rw":
+        return explain_hybrid(rec, authors, i, j, seeds if seeds is not None else rec.content_seeds(i)[0])
     shared = rec.shared_coauthors(i, j)
     if method == "graph_rw" and not len(shared):
         return "Reached through longer paths in the co-author network (3+ steps)"
@@ -292,15 +313,16 @@ def show_rw_details(rec, authors, i, j, table, top):
 
 def rec_table(rec, authors, i, method, k):
     top, sc = rec.recommend(i, method, k, min_rel=MIN_REL_SCORE)
+    seeds = rec.content_seeds(i)[0] if method == "hybrid_rw" else None
     df = pd.DataFrame({
         "Rank": np.arange(1, len(top) + 1),
         "Author": authors["display_name"].to_numpy()[top],
         "Score": np.round(sc, 4),
         "Papers": authors["n_papers"].to_numpy()[top],
         "Topics": [topic_names(c) for c in authors["top_cats"].to_numpy()[top]],
-        "Why": [explain(rec, authors, i, j, method) for j in top],
+        "Why": [explain(rec, authors, i, j, method, seeds) for j in top],
     })
-    if method in ("graph", "graph_rw"):
+    if method in ("graph", "graph_rw", "hybrid_rw"):
         df.insert(3, "Shared co-authors", [len(rec.shared_coauthors(i, j)) for j in top])
     return df, top
 
